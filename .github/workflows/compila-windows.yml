@@ -1,0 +1,72 @@
+name: Compila per a Windows
+
+# El codi és privat (Jaumartang/TwoNavProduccio); aquí només es compila, perquè als repositoris públics Actions és gratis.
+# Es llança a mà o amb: gh workflow run compila-windows.yml -R Jaumartang/TwoNavProduccio-releases -f tag=vX.Y.Z
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta del codi (vX.Y.Z)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Comprova l'etiqueta
+        run: if ($env:TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "etiqueta no vàlida" }
+      - uses: actions/checkout@v5
+        with:
+          repository: Jaumartang/TwoNavProduccio
+          ref: ${{ inputs.tag }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Comprova que l'etiqueta i VERSION coincideixen
+        run: python -c "import os,re; v=re.search(r'^VERSION = .(.+?).\s', open('twonav_prod.py',encoding='utf-8').read(), re.M).group(1); assert os.environ['TAG']=='v'+v, v"
+      - run: pip install pyinstaller -r requirements.txt
+      - name: Tests (si fallen no es compila ni es publica)
+        timeout-minutes: 20
+        run: python -m unittest discover -s tests -t .
+        env:
+          PYTHONUTF8: "1"
+      - run: pyinstaller --noconfirm --windowed --name TwoNavProduccio --icon "$env:GITHUB_WORKSPACE\assets\icon.ico" --add-data "$env:GITHUB_WORKSPACE\assets:assets" --collect-all libusb_package twonav_prod.py
+      - name: Prova que l'executable arrenca
+        run: |
+          $p = Start-Process dist\TwoNavProduccio\TwoNavProduccio.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "la prova no acaba" }
+          if ($p.ExitCode -ne 0) { throw "la prova ha fallat: $($p.ExitCode)" }
+      - name: Crea l'instal.lador
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          $v = $env:TAG.Substring(1)
+          & $iscc.FullName "/DAppVersion=$v" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC ha fallat" }
+      - name: Prova instal.lar i actualitzar a sobre
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\TwoNav Produccio"
+          foreach ($pas in 1,2) {
+            $p = Start-Process dist\TwoNavProduccio-Setup.exe -ArgumentList "/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS" -PassThru
+            if (-not $p.WaitForExit(180000)) { throw "l'instal.lador no acaba (pas $pas)" }
+            if ($p.ExitCode -ne 0) { throw "l'instal.lador ha fallat (pas $pas): $($p.ExitCode)" }
+            if (-not (Test-Path "$app\TwoNavProduccio.exe")) { throw "no s'ha instal.lat (pas $pas)" }
+            Start-Sleep 5
+            if (-not (Get-Process TwoNavProduccio -ErrorAction SilentlyContinue)) { throw "no s'ha tornat a obrir (pas $pas)" }
+          }
+          Get-Process TwoNavProduccio | Stop-Process -Force
+      - name: Publica la release (si ja hi és, p. ex. amb el .dmg de Mac, només hi afegeix l'instal·lador)
+        run: |
+          gh release view "$env:TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload "$env:TAG" dist/TwoNavProduccio-Setup.exe --repo "$env:GITHUB_REPOSITORY" --clobber }
+          else { gh release create "$env:TAG" dist/TwoNavProduccio-Setup.exe --repo "$env:GITHUB_REPOSITORY" --title "$env:TAG" --notes "TwoNav Produccio $env:TAG" }
+        env:
+          GH_TOKEN: ${{ github.token }}
